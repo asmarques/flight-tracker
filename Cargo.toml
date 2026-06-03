@@ -16,7 +16,7 @@ name = "flight-tracker"
 path = "src/bin.rs"
 
 [dependencies]
-adsb = { version = "0.3" }
+adsb = { version = "0.4" }
 anyhow = { version = "1", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 
