@@ -122,6 +122,20 @@ impl Tracker {
         Ok(())
     }
 
+    /// Forget aircraft not heard for at least `max_age`
+    pub fn expire(&mut self, max_age: Duration) {
+        self.expire_at(max_age, SystemTime::now())
+    }
+
+    /// Forget aircraft not heard for at least `max_age` as of `now`
+    pub fn expire_at(&mut self, max_age: Duration, now: SystemTime) {
+        self.map
+            .retain(|_, a| match now.duration_since(a.last_seen) {
+                Ok(age) => age < max_age,
+                Err(_) => true, // last_seen in the future: keep
+            });
+    }
+
     fn update_with_message(&mut self, message: Message, now: SystemTime) {
         match message {
             Message {
@@ -225,9 +239,14 @@ impl Tracker {
 mod tests {
     use super::*;
 
-    // Airborne position, even frame, ICAO 40621D (The 1090 Megahertz Riddle, ch. 5)
+    // Airborne position, even and odd frames, ICAO 40621D (The 1090 Megahertz Riddle, ch. 5)
     const EVEN: &str = "*8D40621D58C382D690C8AC2863A7;";
-    // Mode S surveillance identity reply, squawk 1200
+    const ODD: &str = "*8D40621D58C386435CC412692AD6;";
+    // Aircraft identification, callsign TEST1234, ICAO 40621D
+    const IDENT: &str = "*8D40621D205054D4C72CF49C51F6;";
+    // Mode S surveillance identity reply, squawk 1200, ICAO 40621D
+    const SQUAWK_AVR: &str = "*280008081006BF;";
+    // Mode S surveillance identity reply, squawk 1200, ICAO A40442
     const SQUAWK: [u8; 7] = *b"\x28\x00\x08\x08\xF4\x60\xE0";
 
     fn t(secs: u64) -> SystemTime {
@@ -251,5 +270,41 @@ mod tests {
         assert_eq!(aircraft.len(), 1);
         assert_eq!(aircraft[0].last_seen, t(200));
         assert!(aircraft[0].last_squawk.is_some());
+    }
+
+    #[test]
+    fn expire_removes_only_silent_aircraft() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(EVEN, t(100)).unwrap(); // 40621D
+        tracker.update_with_binary_at(&SQUAWK, t(150)).unwrap(); // A40442
+        tracker.expire_at(Duration::from_secs(60), t(170));
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert_eq!(aircraft[0].last_seen, t(150));
+    }
+
+    #[test]
+    fn aircraft_starts_empty_after_expiry() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(IDENT, t(100)).unwrap();
+        tracker.update_with_avr_at(SQUAWK_AVR, t(101)).unwrap();
+        tracker.update_with_avr_at(EVEN, t(102)).unwrap();
+        tracker.update_with_avr_at(ODD, t(103)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert_eq!(aircraft[0].callsign.as_deref(), Some("TEST1234"));
+        assert!(aircraft[0].last_squawk.is_some());
+        assert!(aircraft[0].latitude.is_some());
+
+        tracker.expire_at(Duration::from_secs(60), t(200));
+        assert!(tracker.get_all_aircraft().is_empty());
+
+        tracker.update_with_avr_at(EVEN, t(201)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert_eq!(aircraft[0].callsign, None);
+        assert_eq!(aircraft[0].last_squawk, None);
+        assert_eq!(aircraft[0].latitude, None);
+        assert_eq!(aircraft[0].longitude, None);
     }
 }
