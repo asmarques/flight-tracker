@@ -28,9 +28,12 @@ pub struct Aircraft {
     pub last_seen: SystemTime,
     /// Last squawk code
     pub last_squawk: Option<Squawk>,
-    last_cpr_even: Option<CPRFrame>,
-    last_cpr_odd: Option<CPRFrame>,
+    last_cpr_even: Option<(CPRFrame, SystemTime)>,
+    last_cpr_odd: Option<(CPRFrame, SystemTime)>,
 }
+
+/// Maximum time between an even and an odd CPR frame for them to be decoded together
+const MAX_CPR_PAIR_AGE: Duration = Duration::from_secs(10);
 
 impl Aircraft {
     fn new(icao_address: ICAOAddress, now: SystemTime) -> Self {
@@ -51,17 +54,26 @@ impl Aircraft {
         }
     }
 
-    fn update_position(&mut self, cpr_frame: CPRFrame) {
+    fn update_position(&mut self, cpr_frame: CPRFrame, now: SystemTime) {
         let last_parity = cpr_frame.parity.clone();
         match last_parity {
             Parity::Even => {
-                self.last_cpr_even = Some(cpr_frame);
+                self.last_cpr_even = Some((cpr_frame, now));
             }
             Parity::Odd => {
-                self.last_cpr_odd = Some(cpr_frame);
+                self.last_cpr_odd = Some((cpr_frame, now));
             }
         }
-        if let (Some(even), Some(odd)) = (&self.last_cpr_even, &self.last_cpr_odd) {
+        if let (Some((even, t_even)), Some((odd, t_odd))) =
+            (&self.last_cpr_even, &self.last_cpr_odd)
+        {
+            let apart = t_even
+                .duration_since(*t_odd)
+                .or_else(|_| t_odd.duration_since(*t_even))
+                .unwrap_or_default();
+            if apart > MAX_CPR_PAIR_AGE {
+                return;
+            }
             let position = match last_parity {
                 Parity::Even => cpr::get_position((odd, even)),
                 Parity::Odd => cpr::get_position((even, odd)),
@@ -171,7 +183,7 @@ impl Tracker {
                 cpr_frame,
             } => {
                 aircraft.altitude = Some(altitude);
-                aircraft.update_position(cpr_frame);
+                aircraft.update_position(cpr_frame, now);
             }
             AirborneVelocity {
                 heading,
@@ -306,5 +318,30 @@ mod tests {
         assert_eq!(aircraft[0].last_squawk, None);
         assert_eq!(aircraft[0].latitude, None);
         assert_eq!(aircraft[0].longitude, None);
+    }
+
+    #[test]
+    fn frames_11s_apart_give_no_position() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(EVEN, t(100)).unwrap();
+        tracker.update_with_avr_at(ODD, t(111)).unwrap();
+        assert_eq!(tracker.get_all_aircraft()[0].latitude, None);
+        assert_eq!(tracker.get_all_aircraft()[0].longitude, None);
+
+        // A new even frame pairs with the odd frame, which is now recent
+        tracker.update_with_avr_at(EVEN, t(115)).unwrap();
+        assert!(tracker.get_all_aircraft()[0].latitude.is_some());
+    }
+
+    #[test]
+    fn frames_9s_apart_give_position() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(EVEN, t(100)).unwrap();
+        tracker.update_with_avr_at(ODD, t(109)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        let latitude = aircraft[0].latitude.unwrap();
+        let longitude = aircraft[0].longitude.unwrap();
+        assert!((latitude - 52.2658).abs() < 1e-3, "latitude {latitude}");
+        assert!((longitude - 3.9389).abs() < 1e-3, "longitude {longitude}");
     }
 }
