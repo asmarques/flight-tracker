@@ -218,7 +218,13 @@ impl Tracker {
     ) {
         use ModeSMessageKind::*;
 
-        let aircraft = self.get_or_create_aircraft(icao_address, now);
+        // A Mode S reply has no address field: the transponder combines its address with the
+        // checksum, and the address is what is left after checking it. A corrupted reply can't
+        // be detected; it just gives a different address. So only accept replies from aircraft
+        // already tracked through ADS-B, whose checksum is verified.
+        let Some(aircraft) = self.map.get_mut(&icao_address) else {
+            return;
+        };
 
         match kind {
             SurveillanceIdentity { squawk } => {
@@ -269,11 +275,22 @@ mod tests {
     const IDENT_BAD_CRC: &str = "*8D40621D205054D4C72DF49C51F6;";
     // Mode S surveillance identity reply, squawk 1200, ICAO 40621D
     const SQUAWK_AVR: &str = "*280008081006BF;";
-    // Mode S surveillance identity reply, squawk 1200, ICAO A40442
-    const SQUAWK: [u8; 7] = *b"\x28\x00\x08\x08\xF4\x60\xE0";
+    // Aircraft identification, callsign KLM1023, ICAO 4840D6 (The 1090 Megahertz Riddle, ch. 3)
+    const IDENT_KLM: &str = "*8D4840D6202CC371C32CE0576098;";
+    // Mode S surveillance identity reply, squawk 1200, ICAO A40442 (adsb's tests)
+    const SQUAWK_A40442: &str = "*28000808F460E0;";
 
     fn t(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    // The binary form of an AVR frame
+    fn binary(avr: &str) -> Vec<u8> {
+        let hex = avr.trim_start_matches('*').trim_end_matches(';');
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -288,10 +305,16 @@ mod tests {
     #[test]
     fn last_seen_uses_given_time_binary() {
         let mut tracker = Tracker::new();
-        tracker.update_with_binary_at(&SQUAWK, t(200)).unwrap();
+        tracker
+            .update_with_binary_at(&binary(IDENT), t(200))
+            .unwrap();
+        assert_eq!(tracker.get_all_aircraft()[0].last_seen, t(200));
+        tracker
+            .update_with_binary_at(&binary(SQUAWK_AVR), t(201))
+            .unwrap();
         let aircraft = tracker.get_all_aircraft();
         assert_eq!(aircraft.len(), 1);
-        assert_eq!(aircraft[0].last_seen, t(200));
+        assert_eq!(aircraft[0].last_seen, t(201));
         assert!(aircraft[0].last_squawk.is_some());
     }
 
@@ -299,7 +322,7 @@ mod tests {
     fn expire_removes_only_silent_aircraft() {
         let mut tracker = Tracker::new();
         tracker.update_with_avr_at(EVEN, t(100)).unwrap(); // 40621D
-        tracker.update_with_binary_at(&SQUAWK, t(150)).unwrap(); // A40442
+        tracker.update_with_avr_at(IDENT_KLM, t(150)).unwrap(); // 4840D6
         tracker.expire_at(Duration::from_secs(60), t(170));
         let aircraft = tracker.get_all_aircraft();
         assert_eq!(aircraft.len(), 1);
@@ -400,5 +423,21 @@ mod tests {
         assert_eq!(aircraft.len(), 1);
         assert_eq!(aircraft[0].callsign.as_deref(), Some("TEST1234"));
         assert_eq!(aircraft[0].last_seen, t(101));
+    }
+
+    #[test]
+    fn squawk_from_untracked_aircraft_is_ignored() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(SQUAWK_A40442, t(100)).unwrap();
+        tracker.update_with_avr_at(SQUAWK_AVR, t(101)).unwrap(); // 40621D, not yet tracked
+        assert!(tracker.get_all_aircraft().is_empty());
+
+        tracker.update_with_avr_at(IDENT, t(102)).unwrap(); // 40621D is now tracked
+        tracker.update_with_avr_at(SQUAWK_A40442, t(103)).unwrap();
+        tracker.update_with_avr_at(SQUAWK_AVR, t(104)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert!(aircraft[0].last_squawk.is_some());
+        assert_eq!(aircraft[0].last_seen, t(104));
     }
 }
