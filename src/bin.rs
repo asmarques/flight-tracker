@@ -85,7 +85,8 @@ fn read_from_network(
 fn write_output(tracker: Arc<Mutex<Tracker>>, expire: Duration) -> JoinHandle<Result<()>> {
     thread::spawn(move || loop {
         thread::sleep(REFRESH_INTERVAL);
-        let tracker = tracker.lock().unwrap();
+        let mut tracker = tracker.lock().unwrap();
+        tracker.expire(expire);
         print_ascii_table(&tracker, &expire);
     })
 }
