@@ -33,7 +33,7 @@ pub struct Aircraft {
 }
 
 impl Aircraft {
-    fn new(icao_address: ICAOAddress) -> Self {
+    fn new(icao_address: ICAOAddress, now: SystemTime) -> Self {
         Aircraft {
             icao_address,
             callsign: None,
@@ -44,7 +44,7 @@ impl Aircraft {
             latitude: None,
             longitude: None,
             vertical_rate_source: None,
-            last_seen: SystemTime::now(),
+            last_seen: now,
             last_cpr_even: None,
             last_cpr_odd: None,
             last_squawk: None,
@@ -92,38 +92,61 @@ impl Tracker {
 
     /// Update the tracker with a received ADSB message in AVR format
     pub fn update_with_avr(&mut self, frame: &str) -> Result<(), adsb::ParserError> {
+        self.update_with_avr_at(frame, SystemTime::now())
+    }
+
+    /// Update the tracker with an ADSB message in AVR format received at `now`
+    pub fn update_with_avr_at(
+        &mut self,
+        frame: &str,
+        now: SystemTime,
+    ) -> Result<(), adsb::ParserError> {
         let (message, _) = adsb::parse_avr(frame)?;
-        self.update_with_message(message);
+        self.update_with_message(message, now);
         Ok(())
     }
 
     /// Update the tracker with a received ADSB message in binary format
     pub fn update_with_binary(&mut self, frame: &[u8]) -> Result<(), adsb::ParserError> {
+        self.update_with_binary_at(frame, SystemTime::now())
+    }
+
+    /// Update the tracker with an ADSB message in binary format received at `now`
+    pub fn update_with_binary_at(
+        &mut self,
+        frame: &[u8],
+        now: SystemTime,
+    ) -> Result<(), adsb::ParserError> {
         let (message, _) = adsb::parse_binary(frame)?;
-        self.update_with_message(message);
+        self.update_with_message(message, now);
         Ok(())
     }
 
-    fn update_with_message(&mut self, message: Message) {
+    fn update_with_message(&mut self, message: Message, now: SystemTime) {
         match message {
             Message {
                 kind: ADSBMessage {
                     icao_address, kind, ..
                 },
                 ..
-            } => self.update_with_adsb_message(icao_address, kind),
+            } => self.update_with_adsb_message(icao_address, kind, now),
             Message {
                 kind: ModeSMessage { icao_address, kind },
                 ..
-            } => self.update_with_mode_s_message(icao_address, kind),
+            } => self.update_with_mode_s_message(icao_address, kind, now),
             _ => (),
         };
     }
 
-    fn update_with_adsb_message(&mut self, icao_address: ICAOAddress, kind: ADSBMessageKind) {
+    fn update_with_adsb_message(
+        &mut self,
+        icao_address: ICAOAddress,
+        kind: ADSBMessageKind,
+        now: SystemTime,
+    ) {
         use ADSBMessageKind::*;
 
-        let aircraft = self.get_or_create_aircraft(icao_address);
+        let aircraft = self.get_or_create_aircraft(icao_address, now);
 
         match kind {
             AircraftIdentification { callsign, .. } => {
@@ -149,13 +172,18 @@ impl Tracker {
             }
         }
 
-        aircraft.last_seen = SystemTime::now();
+        aircraft.last_seen = now;
     }
 
-    fn update_with_mode_s_message(&mut self, icao_address: ICAOAddress, kind: ModeSMessageKind) {
+    fn update_with_mode_s_message(
+        &mut self,
+        icao_address: ICAOAddress,
+        kind: ModeSMessageKind,
+        now: SystemTime,
+    ) {
         use ModeSMessageKind::*;
 
-        let aircraft = self.get_or_create_aircraft(icao_address);
+        let aircraft = self.get_or_create_aircraft(icao_address, now);
 
         match kind {
             SurveillanceIdentity { squawk } => {
@@ -163,13 +191,17 @@ impl Tracker {
             }
         }
 
-        aircraft.last_seen = SystemTime::now();
+        aircraft.last_seen = now;
     }
 
-    fn get_or_create_aircraft(&mut self, icao_address: ICAOAddress) -> &mut Aircraft {
+    fn get_or_create_aircraft(
+        &mut self,
+        icao_address: ICAOAddress,
+        now: SystemTime,
+    ) -> &mut Aircraft {
         self.map
             .entry(icao_address)
-            .or_insert_with(|| Aircraft::new(icao_address))
+            .or_insert_with(|| Aircraft::new(icao_address, now))
     }
 
     /// Get a list of aircraft last seen in the given interval
@@ -186,5 +218,38 @@ impl Tracker {
     // Get a list of all tracked aircraft
     pub fn get_all_aircraft(&self) -> Vec<&Aircraft> {
         self.map.values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Airborne position, even frame, ICAO 40621D (The 1090 Megahertz Riddle, ch. 5)
+    const EVEN: &str = "*8D40621D58C382D690C8AC2863A7;";
+    // Mode S surveillance identity reply, squawk 1200
+    const SQUAWK: [u8; 7] = *b"\x28\x00\x08\x08\xF4\x60\xE0";
+
+    fn t(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn last_seen_uses_given_time() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(EVEN, t(100)).unwrap();
+        assert_eq!(tracker.get_all_aircraft()[0].last_seen, t(100));
+        tracker.update_with_avr_at(EVEN, t(105)).unwrap();
+        assert_eq!(tracker.get_all_aircraft()[0].last_seen, t(105));
+    }
+
+    #[test]
+    fn last_seen_uses_given_time_binary() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_binary_at(&SQUAWK, t(200)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert_eq!(aircraft[0].last_seen, t(200));
+        assert!(aircraft[0].last_squawk.is_some());
     }
 }
