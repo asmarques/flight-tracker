@@ -154,10 +154,15 @@ impl Tracker {
 
     fn update_with_message(&mut self, message: Message, now: SystemTime) {
         match message {
+            // Ignore ADS-B messages that fail their CRC: the payload or the address is corrupt
             Message {
-                kind: ADSBMessage {
-                    icao_address, kind, ..
-                },
+                kind:
+                    ADSBMessage {
+                        icao_address,
+                        kind,
+                        crc: true,
+                        ..
+                    },
                 ..
             } => self.update_with_adsb_message(icao_address, kind, now),
             Message {
@@ -260,6 +265,8 @@ mod tests {
     const ODD: &str = "*8D40621D58C386435CC412692AD6;";
     // Aircraft identification, callsign TEST1234, ICAO 40621D
     const IDENT: &str = "*8D40621D205054D4C72CF49C51F6;";
+    // IDENT with one bit flipped in the callsign, so the CRC fails
+    const IDENT_BAD_CRC: &str = "*8D40621D205054D4C72DF49C51F6;";
     // Mode S surveillance identity reply, squawk 1200, ICAO 40621D
     const SQUAWK_AVR: &str = "*280008081006BF;";
     // Mode S surveillance identity reply, squawk 1200, ICAO A40442
@@ -379,5 +386,19 @@ mod tests {
         aircraft.update_position(frame(0.0, Parity::Odd), t(301));
         assert_eq!(aircraft.position_updated, Some(t(102)));
         assert_eq!((aircraft.latitude, aircraft.longitude), position);
+    }
+
+    #[test]
+    fn adsb_message_with_bad_crc_is_ignored() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(IDENT_BAD_CRC, t(100)).unwrap();
+        assert!(tracker.get_all_aircraft().is_empty());
+
+        tracker.update_with_avr_at(IDENT, t(101)).unwrap();
+        tracker.update_with_avr_at(IDENT_BAD_CRC, t(102)).unwrap();
+        let aircraft = tracker.get_all_aircraft();
+        assert_eq!(aircraft.len(), 1);
+        assert_eq!(aircraft[0].callsign.as_deref(), Some("TEST1234"));
+        assert_eq!(aircraft[0].last_seen, t(101));
     }
 }
