@@ -28,6 +28,8 @@ pub struct Aircraft {
     pub last_seen: SystemTime,
     /// Last squawk code
     pub last_squawk: Option<Squawk>,
+    /// Timestamp for the last time `latitude` and `longitude` were updated
+    pub position_updated: Option<SystemTime>,
     last_cpr_even: Option<(CPRFrame, SystemTime)>,
     last_cpr_odd: Option<(CPRFrame, SystemTime)>,
 }
@@ -48,6 +50,7 @@ impl Aircraft {
             longitude: None,
             vertical_rate_source: None,
             last_seen: now,
+            position_updated: None,
             last_cpr_even: None,
             last_cpr_odd: None,
             last_squawk: None,
@@ -85,6 +88,7 @@ impl Aircraft {
             {
                 self.latitude = Some(latitude);
                 self.longitude = Some(longitude);
+                self.position_updated = Some(now);
             }
         }
     }
@@ -343,5 +347,37 @@ mod tests {
         let longitude = aircraft[0].longitude.unwrap();
         assert!((latitude - 52.2658).abs() < 1e-3, "latitude {latitude}");
         assert!((longitude - 3.9389).abs() < 1e-3, "longitude {longitude}");
+    }
+
+    #[test]
+    fn position_updated_unchanged_when_decode_fails() {
+        let mut tracker = Tracker::new();
+        tracker.update_with_avr_at(EVEN, t(100)).unwrap();
+        assert_eq!(tracker.get_all_aircraft()[0].position_updated, None);
+        tracker.update_with_avr_at(ODD, t(102)).unwrap();
+        let aircraft = tracker.get_all_aircraft()[0].clone();
+        assert_eq!(aircraft.position_updated, Some(t(102)));
+        let position = (aircraft.latitude, aircraft.longitude);
+
+        // The other frame is too old to pair with
+        tracker.update_with_avr_at(ODD, t(200)).unwrap();
+        let aircraft = tracker.get_all_aircraft()[0].clone();
+        assert_eq!(aircraft.last_seen, t(200));
+        assert_eq!(aircraft.position_updated, Some(t(102)));
+        assert_eq!((aircraft.latitude, aircraft.longitude), position);
+
+        // A recent pair that cannot be decoded together (latitude out of range)
+        let aircraft = tracker.map.values_mut().next().unwrap();
+        let frame = |latitude, parity| CPRFrame {
+            position: Position {
+                latitude,
+                longitude: 0.0,
+            },
+            parity,
+        };
+        aircraft.update_position(frame(65536.0, Parity::Even), t(300));
+        aircraft.update_position(frame(0.0, Parity::Odd), t(301));
+        assert_eq!(aircraft.position_updated, Some(t(102)));
+        assert_eq!((aircraft.latitude, aircraft.longitude), position);
     }
 }
